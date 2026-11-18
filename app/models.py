@@ -29,6 +29,15 @@ class TaskState(StrEnum):
     FAILED = "failed"
 
 
+class MaterializationState(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SUPERSEDED = "superseded"
+    INTERRUPTED = "interrupted"
+
+
 class StartTaskRequest(BaseModel):
     station: str = Field(..., examples=["54511"])
     date: str = Field(..., examples=["2026-11-17"])
@@ -101,6 +110,33 @@ class TaskView(BaseModel):
 class ErrorResponse(BaseModel):
     detail: str
     state: str | None = None
+
+
+class MaterializationJobView(BaseModel):
+    id: str
+    task_id: str
+    station: str
+    date: str
+    seq: int
+    state: MaterializationState
+    package_sha256: str
+    package_size: int
+    error: str | None = None
+    generation: int = 0
+    in_flight: bool = False
+    created_at: str
+    updated_at: str
+    completed_at: str | None = None
+
+
+class ObservationDayResponse(BaseModel):
+    station: str
+    date: str
+    slot_count: int
+    package_sha256: str
+    job_id: str
+    published_at: str
+    observations: list[dict]
 
 
 def sha256_file(path) -> str:

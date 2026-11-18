@@ -126,12 +126,13 @@ def build_package(station: str, date: str, revision: str) -> bytes:
     seed = hashlib.sha256(f"{station}|{date}|{revision}".encode()).digest()
     rng = random.Random(seed)
     blob = rng.randbytes(1024 * 1024)
+    # A whole day of 96 fifteen-minute observations, one row per slot.
     rows = [
         "station,date,time,temperature_c,pressure_hpa,wind_mps",
         *[
-            f"{station},{date},{(i // 4) % 24:02d}:{(i * 15) % 60:02d},"
+            f"{station},{date},{i // 4:02d}:{((i % 4) * 15):02d},"
             f"{rng.uniform(-35, 45):.2f},{rng.uniform(850, 1080):.2f},{rng.uniform(0, 30):.2f}"
-            for i in range(240)
+            for i in range(96)
         ],
     ]
     csv_bytes = ("\n".join(rows) + "\n").encode()

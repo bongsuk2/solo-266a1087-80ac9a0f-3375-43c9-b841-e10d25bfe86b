@@ -5,7 +5,8 @@ Usage:
     python scripts/demo.py [--source http://localhost:9000] [--api http://localhost:8000]
 
 The demo collects one archive, pauses/resumes it, switches the source revision,
-refreshes and verifies the downloadable package's size and SHA-256.
+refreshes and verifies the downloadable package's size and SHA-256, then
+materializes its 96 fifteen-minute observations and reads them back.
 """
 
 from __future__ import annotations
@@ -97,6 +98,34 @@ def main() -> int:
         assert hashlib.sha256(package2.content).hexdigest() == done2["verified_sha256"]
         print("revision switch verified:", done2["source_revision"], done2["verified_sha256"][:12])
         print("events:", [e["event"] for e in client.get(f"{api}/tasks/{task_id}/events").json()])
+
+        # Materialize the verified archive into the SQLite observation read model.
+        accepted = client.post(f"{api}/tasks/{task_id}/materializations")
+        accepted.raise_for_status()
+        job_id = accepted.json()["id"]
+        print("materialization accepted:", job_id, accepted.status_code)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            job = client.get(f"{api}/materializations/{job_id}").json()
+            if job["state"] in {"succeeded", "failed", "superseded"}:
+                break
+            time.sleep(0.2)
+        assert job["state"] == "succeeded", job
+        print("materialization:", job["state"], "seq", job["seq"])
+
+        day = client.get(f"{api}/observations/" + f"{args.station}/{args.date}").json()
+        assert day["slot_count"] == 96, day
+        assert day["package_sha256"] == done2["verified_sha256"]
+        first, last = day["observations"][0], day["observations"][-1]
+        print(
+            "observations:", day["slot_count"], "slots",
+            f"{first['time']}..{last['time']}",
+            "digest", day["package_sha256"][:12],
+        )
+        print(
+            "sample:",
+            {k: first[k] for k in ("station", "date", "time", "temperature_c", "pressure_hpa", "wind_mps")},
+        )
     return 0
 
 

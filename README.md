@@ -57,8 +57,58 @@ the current task.
 | `GET /tasks`, `GET /tasks/{id}` | List / inspect tasks (state, bytes, percent, expected vs verified size & SHA-256, error) |
 | `GET /tasks/{id}/events` | Append-only event log for the task |
 | `GET /tasks/{id}/package` | Download the archive; `409` unless completed and verified |
+| `POST /tasks/{id}/materializations` | Materialize a completed, verified package into the SQLite observation read model (`202`, async) |
+| `GET /materializations?station=&date=&state=` | List materialization jobs |
+| `GET /materializations/{job_id}` | Inspect one job (state, pinned digest, error) |
+| `GET /observations/{station}/{date}` | Current whole-day observations plus the backing package SHA-256 |
+| `GET /observations?station=` | List all materialized whole days |
 
 `GET /tasks` accepts `?state=running|paused|completed|failed|queued`.
+
+## Observation materialization
+
+Downstream analysis reads observations directly by station and 15-minute slot.
+`POST /tasks/{id}/materializations` accepts work only for a task that is
+`completed` and whose package passed size/SHA-256 verification; it returns
+`202` immediately and processes in the background (never blocking task
+refresh). On acceptance the current package is **pinned**: it is copied under
+the job's own directory and its digest is fixed, so an in-flight job always
+reads the exact bytes it was accepted against.
+
+Each job extracts `observations.csv` from its pinned tar.gz and enforces:
+
+* CSV columns are written into SQLite under their original header names; the
+  required columns are `station,date,time,temperature_c,pressure_hpa,wind_mps`.
+* Every row's `station` and `date` equal the task's station/date.
+* `time` must be a 15-minute slot (`HH:MM`, optional `:00` seconds); rows
+  sharing a slot collapse to the **last** row in file order.
+* The day must contain **all 96** slots (`00:00` … `23:45`).
+* `temperature_c`, `pressure_hpa` and `wind_mps` must parse to finite numbers
+  (no `NaN`/`Infinity`/blank/non-numeric values).
+
+Any violation fails the whole job; a partial day is never stored.
+
+### Versioning and read guarantees
+
+1. **Whole-day atomic switch.** Rows are staged and swapped together with the
+   `observation_versions` pointer in one SQLite transaction. Readers see only
+   complete days — either the previous version or the new one, never a half day.
+2. **Refresh never waits, never mixes.** A `refresh` re-downloads independently
+   of materialization. While a new version is being processed, reads keep
+   returning the old day with the old package SHA-256.
+3. **Failure keeps the old version.** A failed validation leaves the previously
+   published day untouched; the failed job retains its error.
+4. **Late jobs cannot overwrite newer versions.** Each accepted job gets an
+   increasing per station/date sequence number; a job that is no longer the
+   latest is marked `superseded` and cannot publish, even if it finishes late.
+5. **Restart-safe.** Jobs interrupted by a restart are requeued and resumed
+   from their pinned snapshot; the version pointer exists only after a
+   whole-day commit, so a restart can never expose half-day data.
+6. **Automatic re-materialization.** Once a station/day has been materialized,
+   any later verified `refresh` publication automatically enqueues a new
+   materialization for the new package; the old version stays readable until
+   the new whole day commits.
+
 
 ## Correctness guarantees
 
@@ -127,3 +177,11 @@ resume, revision change mid-pause (old bytes discarded), corruption → failure
 with no downloadable package, outage → failure with reason → successful retry, refresh replacing a package on
 revision change, a source that ignores Range (clean restart, no append), a pause
 issued before a delayed response arrives, and input validation.
+
+The materialization suite additionally covers: CSV parsing and every validation
+rule (96 slots, station/date match, last duplicate wins, finite metrics,
+required columns, bad archives), the end-to-end materialize-and-query flow,
+409 while a job is in flight, failure preserving the old published version,
+refresh never blocking and pinning the old package, a late superseded job
+failing to overwrite the new version, restart resuming an interrupted job with
+no half-day reads, and package-loss tolerance via the pinned snapshot.

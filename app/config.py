@@ -34,5 +34,9 @@ class Settings:
         return self.data_dir / "packages"
 
     @property
+    def materializations_dir(self) -> Path:
+        return self.data_dir / "materializations"
+
+    @property
     def database_path(self) -> Path:
         return self.data_dir / "collector.sqlite3"

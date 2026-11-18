@@ -7,13 +7,21 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
 from . import __version__
 from .collector import Collector
 from .config import Settings
-from .models import ErrorResponse, StartTaskRequest, TaskState, TaskView
+from .models import (
+    ErrorResponse,
+    MaterializationJobView,
+    MaterializationState,
+    ObservationDayResponse,
+    StartTaskRequest,
+    TaskState,
+    TaskView,
+)
 from .store import utcnow
 
 
@@ -198,6 +206,67 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
             },
         )
 
+    # -- observation materialization ------------------------------------
+    @app.post(
+        "/tasks/{task_id}/materializations",
+        response_model=MaterializationJobView,
+        status_code=202,
+        responses={
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+        },
+    )
+    async def create_materialization(task_id: str, response: Response):
+        row_or_404(task_id)
+        result = await collector.materializer.materialize_for_task(task_id)
+        if not result["ok"]:
+            raise HTTPException(result["status"], detail=result["detail"])
+        response.status_code = result["status"]
+        return result["job"]
+
+    @app.get(
+        "/materializations/{job_id}",
+        response_model=MaterializationJobView,
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def get_materialization(job_id: str):
+        try:
+            return collector.materializer.view(job_id)
+        except KeyError:
+            raise HTTPException(404, detail="materialization job not found")
+
+    @app.get("/materializations", response_model=list[MaterializationJobView])
+    async def list_materializations(
+        station: str | None = None,
+        date: str | None = None,
+        state: MaterializationState | None = None,
+    ):
+        return collector.materializer.list_views(
+            station=station,
+            date=date,
+            state=state.value if state else None,
+        )
+
+    @app.get(
+        "/observations/{station}/{date}",
+        response_model=ObservationDayResponse,
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def get_observations(station: str, date: str):
+        day = collector.materializer.read_day(station, date)
+        if day is None:
+            raise HTTPException(404, detail="no materialized whole-day observations for station/date")
+        return day
+
+    @app.get("/observations", response_model=list[ObservationDayResponse])
+    async def list_observations(station: str | None = None):
+        days = []
+        for version in collector.store.list_observation_days(station):
+            day = collector.materializer.read_day(version["station"], version["date"])
+            if day is not None:
+                days.append(day)
+        return days
+
     @app.get("/")
     async def index(request: Request):
         base = str(request.base_url).rstrip("/")
@@ -216,6 +285,11 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
                 "POST /tasks/{id}/refresh",
                 "GET /tasks/{id}/events",
                 "GET /tasks/{id}/package",
+                "POST /tasks/{id}/materializations",
+                "GET /materializations?station=&date=&state=",
+                "GET /materializations/{job_id}",
+                "GET /observations/{station}/{date}",
+                "GET /observations?station=",
             ],
         }
 

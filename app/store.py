@@ -42,6 +42,43 @@ CREATE TABLE IF NOT EXISTS task_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
+
+-- One row per accepted materialization request.  ``seq`` orders the accepted
+-- versions for a station/date: only the highest-seq job may publish, and the
+-- observation_versions pointer moves only inside the publish transaction.
+CREATE TABLE IF NOT EXISTS materialization_jobs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    station TEXT NOT NULL,
+    date TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    package_sha256 TEXT NOT NULL,
+    package_size INTEGER NOT NULL,
+    package_path TEXT NOT NULL,
+    snapshot_path TEXT,
+    error TEXT,
+    generation INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (station, date, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mjobs_lookup
+    ON materialization_jobs(station, date, seq);
+
+-- The current materialized version for each station/date.  A row exists only
+-- for whole, validated days, so readers can never observe half-day data.
+CREATE TABLE IF NOT EXISTS observation_versions (
+    station TEXT NOT NULL,
+    date TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    package_sha256 TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    PRIMARY KEY (station, date)
+) WITHOUT ROWID;
 """
 
 
@@ -200,3 +237,131 @@ class Store:
             "INSERT INTO task_events (task_id, at, event, detail) VALUES (?, ?, ?, ?)",
             (task_id, at, event, detail),
         )
+
+    # -- materialization jobs -------------------------------------------
+    def next_materialization_seq(self, conn: sqlite3.Connection, station: str, date: str) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq "
+            "FROM materialization_jobs WHERE station=? AND date=?",
+            (station, date),
+        ).fetchone()
+        return int(row["next_seq"])
+
+    def insert_materialization_job(
+        self,
+        job_id: str,
+        task_id: str,
+        station: str,
+        date: str,
+        seq: int,
+        package_path: str,
+        package_sha256: str,
+        package_size: int,
+        snapshot_path: str,
+    ) -> None:
+        now = utcnow()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO materialization_jobs "
+                "(id, task_id, station, date, seq, state, package_sha256, package_size, "
+                "package_path, snapshot_path, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id, task_id, station, date, seq, package_sha256, package_size,
+                    package_path, snapshot_path, now, now,
+                ),
+            )
+
+    def get_materialization_job(self, job_id: str) -> sqlite3.Row | None:
+        return self.connection().execute(
+            "SELECT * FROM materialization_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+
+    def list_materialization_jobs(
+        self, station: str | None = None, date: str | None = None, state: str | None = None
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM materialization_jobs WHERE 1=1"
+        params: list[Any] = []
+        if station is not None:
+            sql += " AND station=?"
+            params.append(station)
+        if date is not None:
+            sql += " AND date=?"
+            params.append(date)
+        if state is not None:
+            sql += " AND state=?"
+            params.append(state)
+        sql += " ORDER BY created_at DESC, seq DESC"
+        return self.connection().execute(sql, params).fetchall()
+
+    def latest_materialization_job(self, station: str, date: str) -> sqlite3.Row | None:
+        return self.connection().execute(
+            "SELECT * FROM materialization_jobs WHERE station=? AND date=? "
+            "ORDER BY seq DESC LIMIT 1",
+            (station, date),
+        ).fetchone()
+
+    def latest_succeeded_materialization(self, station: str, date: str) -> sqlite3.Row | None:
+        return self.connection().execute(
+            "SELECT * FROM materialization_jobs WHERE station=? AND date=? AND state='succeeded' "
+            "ORDER BY seq DESC LIMIT 1",
+            (station, date),
+        ).fetchone()
+
+    def list_materialization_jobs_by_state(self, state: str) -> list[sqlite3.Row]:
+        return self.connection().execute(
+            "SELECT * FROM materialization_jobs WHERE state=? ORDER BY created_at", (state,)
+        ).fetchall()
+
+    def update_materialization_job(
+        self, conn: sqlite3.Connection, job_id: str, **fields: Any
+    ) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = utcnow()
+        assignments = ", ".join(f"{name}=?" for name in fields)
+        values = list(fields.values()) + [job_id]
+        conn.execute(f"UPDATE materialization_jobs SET {assignments} WHERE id=?", values)
+
+    def cas_materialization_state(
+        self,
+        job_id: str,
+        expected_state: str | tuple[str, ...],
+        new_state: str,
+        *,
+        expected_generation: int | None = None,
+        **fields: Any,
+    ) -> bool:
+        expected = (
+            (expected_state,) if isinstance(expected_state, str) else tuple(expected_state)
+        )
+        fields = {**fields, "state": new_state, "updated_at": utcnow()}
+        assignments = ", ".join(f"{name}=?" for name in fields)
+        placeholders = ", ".join("?" for _ in expected)
+        sql = (
+            f"UPDATE materialization_jobs SET {assignments} "
+            f"WHERE id=? AND state IN ({placeholders})"
+        )
+        values = list(fields.values()) + [job_id, *expected]
+        if expected_generation is not None:
+            sql += " AND generation=?"
+            values.append(expected_generation)
+        with self.transaction() as conn:
+            cur = conn.execute(sql, values)
+            return cur.rowcount == 1
+
+    # -- materialized read model ----------------------------------------
+    def get_observation_version(self, station: str, date: str) -> sqlite3.Row | None:
+        return self.connection().execute(
+            "SELECT * FROM observation_versions WHERE station=? AND date=?",
+            (station, date),
+        ).fetchone()
+
+    def list_observation_days(self, station: str | None = None) -> list[sqlite3.Row]:
+        if station is None:
+            return self.connection().execute(
+                "SELECT * FROM observation_versions ORDER BY station, date"
+            ).fetchall()
+        return self.connection().execute(
+            "SELECT * FROM observation_versions WHERE station=? ORDER BY date", (station,)
+        ).fetchall()

@@ -31,6 +31,7 @@ from typing import Any
 import httpx
 
 from .config import Settings
+from .materializer import Materializer
 from .models import CatalogEntry
 from .store import Store, utcnow
 
@@ -69,10 +70,12 @@ class Collector:
     ):
         self.settings = settings
         self.store = Store(settings.database_path)
+        self.materializer = Materializer(settings, self.store)
         settings.parts_dir.mkdir(parents=True, exist_ok=True)
         settings.packages_dir.mkdir(parents=True, exist_ok=True)
         self._runs: dict[str, RunningTask] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._notify_tasks: set[asyncio.Task] = set()
         self._client: httpx.AsyncClient | None = http_client
         self._owns_client = http_client is None
 
@@ -86,6 +89,7 @@ class Collector:
             )
         interrupted = [row["id"] for row in self.store.list("running")]
         self._recover_interrupted()
+        await self.materializer.startup()
         if self.settings.auto_resume:
             # Only tasks that were mid-transfer when the process died (plus queued
             # work) resume automatically; an operator's explicit pause is respected.
@@ -102,7 +106,10 @@ class Collector:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+        if self._notify_tasks:
+            await asyncio.wait(self._notify_tasks, timeout=10)
         self._recover_interrupted()
+        await self.materializer.shutdown()
         try:
             self.store.close()
         except Exception:  # noqa: BLE001 - shutdown must not mask the real error
@@ -110,6 +117,25 @@ class Collector:
         if self._owns_client and self._client:
             await self._client.aclose()
             self._client = None
+
+    def _schedule_materialization_notify(self, task_id: str) -> None:
+        """Fire-and-forget hook after a verified package is published.
+
+        Runs on the event loop without blocking the download worker; the
+        materializer itself decides whether the station/day was previously
+        materialized.  A materialization failure can never roll back the
+        already-committed package publication, so all errors are logged here.
+        """
+
+        async def _notify() -> None:
+            try:
+                await self.materializer.notify_package_published(task_id)
+            except Exception:  # noqa: BLE001 - publish must not depend on materialization
+                log.exception("auto materialization notify failed for %s", task_id)
+
+        task = asyncio.create_task(_notify(), name=f"materialize-notify:{task_id}")
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
 
     def _recover_interrupted(self) -> None:
         """A process restart leaves running tasks resumable rather than lost."""
@@ -625,6 +651,9 @@ class Collector:
             if old != final:
                 old.unlink(missing_ok=True)
         self.store.event(run.task_id, "verified", f"sha256={entry.sha256} size={entry.size}")
+        # A new verified revision is now the package of record; re-materialize
+        # station/days that downstream already reads from.
+        self._schedule_materialization_notify(run.task_id)
 
     def _discard_parts(self, task_id: str, keep: Path | None = None) -> None:
         for stale in self.settings.parts_dir.glob(f"{task_id}-*.part"):
